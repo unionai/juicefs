@@ -467,6 +467,23 @@ func (opt *LoadOption) check() {
 	}
 }
 
+// sliceLaneID is the part of a slice ID the nextChunk allocator produced: the
+// ID without the writer-session domain NewSlice composes into the bits from
+// sliceDomainShift up. The allocator counter is raw (NewSlice adds the domain
+// after drawing from it), so a load that rebuilds the counter from the slices
+// must compare raw against raw. Taking the whole ID leaks the domain into the
+// counter: every later NewSlice with a domain then sees a raw ID past its
+// 42-bit lane and fails with ENOSPC, and anything that set the dumped counter
+// on purpose (a clone moving its allocator past the source's) is overridden.
+//
+// For an ID written without a domain this is the ID itself as long as it is
+// below 2^42. A domain-less ID at or above 2^42 (a counter pushed there by
+// random fork offsets) is covered by the dumped counter, which is at least as
+// large as every ID its allocator handed out.
+func sliceLaneID(id uint64) int64 {
+	return int64(id & (1<<sliceDomainShift - 1))
+}
+
 func (c *DumpedCounters) updateFromSegment(seg *BakSegment, counters *[]*pb.Counter) bool {
 	recordInode := func(inode uint64) {
 		if Ino(inode) < TrashInode {
@@ -506,12 +523,12 @@ func (c *DumpedCounters) updateFromSegment(seg *BakSegment, counters *[]*pb.Coun
 		for _, chunk := range seg.val.(*pb.Batch).Chunks {
 			recordInode(chunk.Inode)
 			for _, s := range readSliceBuf(chunk.Slices) {
-				c.NextChunk = max(c.NextChunk, int64(s.id)+1)
+				c.NextChunk = max(c.NextChunk, sliceLaneID(s.id)+1)
 			}
 		}
 	case segTypeSliceRef:
 		for _, ref := range seg.val.(*pb.Batch).SliceRefs {
-			c.NextChunk = max(c.NextChunk, int64(ref.Id)+1)
+			c.NextChunk = max(c.NextChunk, sliceLaneID(ref.Id)+1)
 		}
 	case segTypeSustained:
 		for _, sustained := range seg.val.(*pb.Batch).Sustained {
