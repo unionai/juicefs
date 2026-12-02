@@ -17,9 +17,11 @@
 package meta
 
 import (
+	"fmt"
 	"io"
 	"path"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -113,4 +115,56 @@ func TestMemKVDumpMetaNoGoroutineLeakOnFailure(t *testing.T) {
 			km.client = &failFastDumpScan{tkvClient: km.client}
 		},
 	)
+}
+
+// A JSON dump carries the same hazard the binary one does: a slice ID has the
+// writer's domain above the lane, so rebuilding nextChunk from whole IDs
+// hands the next writer a raw ID past its 42-bit lane and every NewSlice
+// fails with ENOSPC. Over FUSE passthrough close(2) has already returned 0,
+// so the write is lost silently.
+//
+// `juicefs load` (JSON) rebuilt the counter from whole IDs long after the
+// binary path was fixed. flyteplugins-union only uses --binary, but dump/load
+// are user-facing commands and the failure mode is silent data loss, so the
+// two paths should not disagree.
+func TestLoadEntriesNextChunkIgnoresSliceDomain(t *testing.T) {
+	const lane = uint64(1) << sliceDomainShift
+	tagged := func(domain, raw uint64) uint64 { return domain<<sliceDomainShift | raw }
+	cases := []struct {
+		name    string
+		counter int64  // the dump's own nextChunk
+		slice   uint64 // the one slice in the dump
+		want    int64
+	}{
+		{"clone keeps its dumped counter", 1<<40 + 4097, tagged(1, 2), 1<<40 + 4097},
+		{"raw part of a tagged slice raises the counter", 3, tagged(17, 57350), 57351},
+		{"untagged slice", 10, 30, 31},
+		{"legacy counter past the lane is kept", int64(lane) + 8192, lane + 5, int64(lane) + 8192},
+		{"legacy slice allocated after the counter was dumped", int64(lane) + 8192, lane + 8192, int64(lane) + 8193},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			dump := fmt.Sprintf(`{
+  "Setting": {"Name": "test", "BlockSize": 4096},
+  "Counters": {"usedSpace": 0, "usedInodes": 0, "nextInode": 3, "nextChunk": %d, "nextSession": 1, "nextTrash": 0},
+  "FSTree": {
+    "attr": {"inode": 1, "type": "directory", "mode": 511, "nlink": 2},
+    "entries": {
+      "f": {
+        "attr": {"inode": 2, "type": "regular", "mode": 420, "nlink": 1, "length": 4096},
+        "chunks": [{"index": 0, "slices": [{"id": %d, "size": 4096, "len": 4096}]}]
+      }
+    }
+  }
+}`, c.counter, c.slice)
+			_, counters, _, _, err := loadEntries(strings.NewReader(dump), func(*DumpedEntry) {}, nil)
+			if err != nil {
+				t.Fatalf("loadEntries: %v", err)
+			}
+			if counters.NextChunk != c.want {
+				t.Fatalf("nextChunk = %d, want %d (dumped %d, slice %d)",
+					counters.NextChunk, c.want, c.counter, c.slice)
+			}
+		})
+	}
 }

@@ -467,6 +467,51 @@ func (opt *LoadOption) check() {
 	}
 }
 
+// sliceLaneID is the part of a slice ID the nextChunk allocator produced: the
+// ID without the writer-session domain NewSlice composes into the bits from
+// sliceDomainShift up. The allocator counter is raw (NewSlice adds the domain
+// after drawing from it), so a load that rebuilds the counter from the slices
+// must compare raw against raw. Taking the whole ID leaks the domain into the
+// counter: every later NewSlice with a domain then sees a raw ID past its
+// 42-bit lane and fails with ENOSPC, and anything that set the dumped counter
+// on purpose (a clone moving its allocator past the source's) is overridden.
+//
+// The bits above the lane are ambiguous on their own, though: a domain-less
+// volume whose counter was pushed past 2^42 (random fork offsets) has plain
+// IDs up there too, and masking those could rebuild a counter below an ID
+// already in use. The dumped counter can't settle it alone either: a backup
+// reads the counters before it scans the chunks, so a slice allocated in
+// between can sit above the dumped counter. See rebuildNextChunk.
+func sliceLaneID(id uint64) int64 {
+	return int64(id & (1<<sliceDomainShift - 1))
+}
+
+func (c *DumpedCounters) recordSlice(id uint64) {
+	c.maxSliceID = max(c.maxSliceID, id)
+	c.maxSliceLaneID = max(c.maxSliceLaneID, sliceLaneID(id))
+}
+
+// rebuildNextChunk sets NextChunk once every segment has been read.
+//
+// A dumped counter below 2^42 means the allocator never left the lane: its
+// writers can only have handed out raw IDs below 2^42 (NewSlice refuses
+// anything past it), so every ID with bits above the lane carries a domain
+// and is compared by its raw part. A dumped counter at or past 2^42 means a
+// legacy domain-less volume (no domain writer can use it: its raw IDs would
+// be past the lane), so whole IDs are compared, as upstream does. The
+// counter-vs-scan race above only ever adds IDs at or above the dumped
+// counter from the same allocator, so it falls on the same side of 2^42 and
+// is covered either way.
+func (c *DumpedCounters) rebuildNextChunk() {
+	next := max(c.NextChunk, c.dumpedNextChunk)
+	if c.dumpedNextChunk < 1<<sliceDomainShift {
+		next = max(next, c.maxSliceLaneID+1)
+	} else if c.maxSliceID > 0 {
+		next = max(next, int64(c.maxSliceID)+1)
+	}
+	c.NextChunk = next
+}
+
 func (c *DumpedCounters) updateFromSegment(seg *BakSegment, counters *[]*pb.Counter) bool {
 	recordInode := func(inode uint64) {
 		if Ino(inode) < TrashInode {
@@ -484,7 +529,7 @@ func (c *DumpedCounters) updateFromSegment(seg *BakSegment, counters *[]*pb.Coun
 			case "nextInode":
 				c.NextInode = max(c.NextInode, counter.Value)
 			case "nextChunk":
-				c.NextChunk = max(c.NextChunk, counter.Value)
+				c.dumpedNextChunk = max(c.dumpedNextChunk, counter.Value)
 			case "nextSession":
 				c.NextSession = max(c.NextSession, counter.Value)
 			case "nextTrash":
@@ -506,12 +551,12 @@ func (c *DumpedCounters) updateFromSegment(seg *BakSegment, counters *[]*pb.Coun
 		for _, chunk := range seg.val.(*pb.Batch).Chunks {
 			recordInode(chunk.Inode)
 			for _, s := range readSliceBuf(chunk.Slices) {
-				c.NextChunk = max(c.NextChunk, int64(s.id)+1)
+				c.recordSlice(s.id)
 			}
 		}
 	case segTypeSliceRef:
 		for _, ref := range seg.val.(*pb.Batch).SliceRefs {
-			c.NextChunk = max(c.NextChunk, int64(ref.Id)+1)
+			c.recordSlice(ref.Id)
 		}
 	case segTypeSustained:
 		for _, sustained := range seg.val.(*pb.Batch).Sustained {
@@ -529,6 +574,7 @@ func (c *DumpedCounters) updateFromSegment(seg *BakSegment, counters *[]*pb.Coun
 }
 
 func (c *DumpedCounters) toBatch(counters []*pb.Counter) *pb.Batch {
+	c.rebuildNextChunk()
 	others := counters[:0]
 	for _, counter := range counters {
 		switch counter.Key {

@@ -19,11 +19,13 @@ package meta
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/juicedata/juicefs/pkg/meta/pb"
@@ -299,5 +301,109 @@ func TestBackupReadFooter(t *testing.T) {
 				t.Fatalf("got %v, want error: %t", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+// A load rebuilds nextChunk as the max of the dumped counter and every slice
+// ID + 1. With slice domains, a slice ID is domain<<sliceDomainShift | raw while
+// the counter is raw, so only the raw part may enter that max: otherwise the
+// domain leaks into the counter, every later NewSlice with a domain is past its
+// lane (ENOSPC), and a counter set on purpose in the dump is overridden.
+func TestLoadMetaV2NextChunkIgnoresSliceDomain(t *testing.T) {
+	const lane = uint64(1) << sliceDomainShift
+	tagged := func(domain, raw uint64) uint64 { return domain<<sliceDomainShift | raw }
+	cases := []struct {
+		name    string
+		counter int64  // dumped nextChunk
+		slice   uint64 // ID of the one slice (chunk + slice ref)
+		want    int64
+	}{
+		// Volume.clone() moves the allocator 2^40 past the source's; the
+		// source's slices were written under domain 1.
+		{"clone keeps its dumped counter", 1<<40 + 4097, tagged(1, 2), 1<<40 + 4097},
+		// The raw part of a domain-tagged slice above the dumped counter
+		// still raises it, by raw + 1 (Delve Bio: (17<<42)|57350).
+		{"raw part of a tagged slice raises the counter", 3, tagged(17, 57350), 57351},
+		// No domains: unchanged from upstream.
+		{"untagged slice", 10, 30, 31},
+		// A domain-less counter pushed past 2^42 by random fork offsets is
+		// kept as dumped, never lowered.
+		{"legacy counter past the lane is kept", int64(lane) + 8192, lane + 5, int64(lane) + 8192},
+		// A backup reads the counters before it scans the chunks, so a
+		// legacy slice allocated in between sits at the dumped counter. It
+		// must still raise the counter by its whole ID, or the next NewSlice
+		// reuses it.
+		{"legacy slice allocated after the counter was dumped", int64(lane) + 8192, lane + 8192, int64(lane) + 8193},
+	}
+	backup := func(t *testing.T, source pb.Footer_Engine, counter int64, id uint64) []byte {
+		t.Helper()
+		var data bytes.Buffer
+		bak := newBakFormat()
+		bak.Footer.Msg.Source = source
+		format, err := json.Marshal(testFormat())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := bak.writeSegment(&data, newBakSegment(&pb.Format{Data: format})); err != nil {
+			t.Fatal(err)
+		}
+		attr := (&Attr{Typ: TypeFile, Mode: 0644, Nlink: 1, Parent: RootInode, Length: 4096}).Marshal()
+		for _, batch := range []*pb.Batch{
+			{Counters: []*pb.Counter{{Key: "nextInode", Value: 3}, {Key: "nextChunk", Value: counter}}},
+			{Nodes: []*pb.Node{{Inode: 2, Data: attr}}},
+			{Chunks: []*pb.Chunk{{Inode: 2, Index: 0, Slices: marshalSlice(0, id, 4096, 0, 4096)}}},
+			{SliceRefs: []*pb.SliceRef{{Id: id, Size: 4096, Refs: 1}}},
+		} {
+			if err := bak.writeSegment(&data, newBakSegment(batch)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := bak.writeFooter(&data); err != nil {
+			t.Fatal(err)
+		}
+		return data.Bytes()
+	}
+	for _, engine := range []string{"sqlite3", "badger"} {
+		for _, source := range []pb.Footer_Engine{pb.Footer_SQL, pb.Footer_KV} {
+			for _, tc := range cases {
+				t.Run(engine+"/"+source.String()+"/"+tc.name, func(t *testing.T) {
+					conf := testConfig()
+					conf.SliceDomain = 5
+					m := NewClient(engine+"://"+filepath.Join(t.TempDir(), "meta"), conf)
+					t.Cleanup(func() { _ = m.Shutdown() })
+					if err := m.Reset(); err != nil {
+						t.Fatal(err)
+					}
+					if err := m.LoadMetaV2(Background(), bytes.NewReader(backup(t, source, tc.counter, tc.slice)), &LoadOption{Threads: 2}); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := m.Load(false); err != nil {
+						t.Fatal(err)
+					}
+					got, err := m.getBase().en.getCounter("nextChunk")
+					if err != nil {
+						t.Fatal(err)
+					}
+					if got != tc.want {
+						t.Fatalf("nextChunk: got %d (domain %d, raw %d), want %d", got, got>>sliceDomainShift, uint64(got)&(lane-1), tc.want)
+					}
+					// A writer with a slice domain draws from the loaded counter.
+					var id uint64
+					st := m.NewSlice(Background(), &id)
+					if uint64(tc.want) >= lane {
+						if st != syscall.ENOSPC {
+							t.Fatalf("NewSlice on a counter past the lane: got %s (id %d), want ENOSPC", st, id)
+						}
+						return
+					}
+					if st != 0 {
+						t.Fatalf("NewSlice after load: %s", st)
+					}
+					if want := tagged(5, uint64(tc.want)); id != want {
+						t.Fatalf("NewSlice after load: got %d (domain %d, raw %d), want %d", id, id>>sliceDomainShift, id&(lane-1), want)
+					}
+				})
+			}
+		}
 	}
 }
