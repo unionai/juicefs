@@ -509,6 +509,17 @@ func loadEntries(r io.Reader, load func(*DumpedEntry), addChunk func(*chunkKey))
 		return
 	}
 
+	// Same rebuild the binary path does, and for the same reason: a slice ID
+	// carries the writer's domain above the lane, so a counter rebuilt from
+	// whole IDs hands the next writer a raw ID past its lane and every
+	// NewSlice then fails with ENOSPC. Deferred to here because "Counters"
+	// and "entries" arrive in whichever order the dump has them, and the
+	// masking decision needs the dumped counter.
+	if dm.Counters != nil {
+		counters.dumpedNextChunk = dm.Counters.NextChunk
+	}
+	counters.rebuildNextChunk()
+
 	logger.Infof("Dumped counters: %+v", *dm.Counters)
 	logger.Infof("Loaded counters: %+v", *counters)
 	return
@@ -571,9 +582,7 @@ func decodeEntry(dec *json.Decoder, parent Ino, cs *DumpedCounters, parents map[
 						if addChunk != nil && refs[ck] == 1 {
 							addChunk(&ck)
 						}
-						if cs.NextChunk <= int64(s.Id) {
-							cs.NextChunk = int64(s.Id) + 1
-						}
+						cs.recordSlice(s.Id)
 					}
 				}
 			}
