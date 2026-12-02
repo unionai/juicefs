@@ -44,6 +44,11 @@ type DumpedCounters struct {
 	NextTrash         int64 `json:"nextTrash"`
 	NextCleanupSlices int64 `json:"nextCleanupSlices,omitempty"` // deprecated, always 0
 	LastChangelog     int64 `json:"lastChangelog,omitempty"`
+
+	// Binary-load bookkeeping for nextChunk (see sliceLaneID); not serialized.
+	dumpedNextChunk int64  // largest nextChunk counter in the backup
+	maxSliceID      uint64 // largest slice ID seen, whole
+	maxSliceLaneID  int64  // largest slice ID seen, raw part only
 }
 
 type DumpedDelFile struct {

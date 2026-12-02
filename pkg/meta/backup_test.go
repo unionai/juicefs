@@ -329,6 +329,11 @@ func TestLoadMetaV2NextChunkIgnoresSliceDomain(t *testing.T) {
 		// A domain-less counter pushed past 2^42 by random fork offsets is
 		// kept as dumped, never lowered.
 		{"legacy counter past the lane is kept", int64(lane) + 8192, lane + 5, int64(lane) + 8192},
+		// A backup reads the counters before it scans the chunks, so a
+		// legacy slice allocated in between sits at the dumped counter. It
+		// must still raise the counter by its whole ID, or the next NewSlice
+		// reuses it.
+		{"legacy slice allocated after the counter was dumped", int64(lane) + 8192, lane + 8192, int64(lane) + 8193},
 	}
 	backup := func(t *testing.T, source pb.Footer_Engine, counter int64, id uint64) []byte {
 		t.Helper()
