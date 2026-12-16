@@ -53,3 +53,10 @@ type ChunkStore interface {
 	UpdateLimit(upload, download int64)
 	BlobStorage() object.ObjectStorage
 }
+
+// StagingFlusher is an optional interface implemented by ChunkStores that
+// support writeback with UploadDelay and can enqueue staged blocks through a
+// ledger mark for immediate upload without waiting for UploadDelay to expire.
+type StagingFlusher interface {
+	FlushStagedThrough(mark uint64)
+}

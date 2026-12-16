@@ -742,10 +742,14 @@ func (v *VFS) checkpointAndDrainMode(ctx meta.Context, dst string, delta bool, d
 	logger.Infof("checkpoint: snapshotting metadata store to %s", dst)
 	start := time.Now()
 	var mark uint64
+	flusher, _ := v.Store.(chunk.StagingFlusher)
 	onPin := func() {
 		mark = chunk.StagingMark()
 		release()
 		atomic.StoreUint64(pinned, 1)
+		if flusher != nil {
+			flusher.FlushStagedThrough(mark)
+		}
 		logger.Infof("checkpoint: snapshot pinned after %s", time.Since(start))
 	}
 	var err error
@@ -781,6 +785,9 @@ func (v *VFS) checkpointAndDrainMode(ctx meta.Context, dst string, delta bool, d
 	}
 	logger.Infof("checkpoint: snapshot written in %s", time.Since(start))
 	for {
+		if flusher != nil {
+			flusher.FlushStagedThrough(mark)
+		}
 		n := uint64(chunk.PendingStagedThrough(mark))
 		atomic.StoreUint64(remain, n)
 		if n == 0 {

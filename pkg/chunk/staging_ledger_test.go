@@ -56,6 +56,21 @@ func TestStagingLedgerCountsOnlyBlocksBeforeTheMark(t *testing.T) {
 	}
 }
 
+func TestStagingLedgerKeysThrough(t *testing.T) {
+	l := freshLedger(t)
+	l.add("a", "")
+	l.add("b", "")
+	m := StagingMark()
+	l.add("c", "")
+	got := make(map[string]bool)
+	for _, k := range l.keysThrough(m) {
+		got[k] = true
+	}
+	if len(got) != 2 || !got["a"] || !got["b"] || got["c"] {
+		t.Fatalf("keysThrough(%d) = %v, want {a, b}", m, got)
+	}
+}
+
 func TestStagingLedgerEmptyMarkIsZero(t *testing.T) {
 	freshLedger(t)
 	if m := StagingMark(); m != 0 {
