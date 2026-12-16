@@ -1156,6 +1156,39 @@ func (store *cachedStore) scanDelayedStaging() {
 	}
 }
 
+// FlushStagedThrough enqueues delayed writeback blocks staged at or before mark
+// for immediate upload, bypassing UploadDelay so checkpoints do not wait for
+// UploadDelay to expire while leaving post-mark writes delayed to coalesce.
+// Non-blocking: if pendingCh is full, remaining items stay pending and are
+// picked up on the next poll.
+func (store *cachedStore) FlushStagedThrough(mark uint64) {
+	if !store.conf.Writeback || store.pendingCh == nil || !store.canUpload() {
+		return
+	}
+	keys := ledger.keysThrough(mark)
+	if len(keys) == 0 {
+		return
+	}
+	store.pendingMutex.Lock()
+	items := make([]*pendingItem, 0, len(keys))
+	for _, key := range keys {
+		if item := store.pendingKeys[key]; item != nil {
+			items = append(items, item)
+		}
+	}
+	store.pendingMutex.Unlock()
+	for _, item := range items {
+		if item.uploading.CompareAndSwap(false, true) {
+			select {
+			case store.pendingCh <- item:
+			default:
+				item.uploading.Store(false)
+				return
+			}
+		}
+	}
+}
+
 func (store *cachedStore) uploader() {
 	for it := range store.pendingCh {
 		store.uploadStagingFile(it.key, it.fpath)

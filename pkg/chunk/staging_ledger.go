@@ -105,6 +105,20 @@ func (l *stagingLedger) pendingThrough(mark uint64) int {
 	return n
 }
 
+// keysThrough returns the keys staged at or before mark that are still in the
+// ledger.
+func (l *stagingLedger) keysThrough(mark uint64) []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var out []string
+	for key, b := range l.keys {
+		if b.seq <= mark {
+			out = append(out, key)
+		}
+	}
+	return out
+}
+
 // StagingMark returns a mark covering every block staged so far. Blocks
 // staged later get higher sequence numbers and are not covered.
 func StagingMark() uint64 { return ledger.mark() }

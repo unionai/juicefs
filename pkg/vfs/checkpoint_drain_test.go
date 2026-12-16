@@ -98,6 +98,10 @@ func sliceOf(key string) uint64 {
 // upload in the background — the configuration the checkpoint drain exists
 // for. metaURI picks the engine: badger has a snapshot pin, sqlite does not.
 func newWritebackVFS(t *testing.T, metaURI string, blob object.ObjectStorage) *VFS {
+	return newWritebackVFSWithDelay(t, metaURI, blob, 0)
+}
+
+func newWritebackVFSWithDelay(t *testing.T, metaURI string, blob object.ObjectStorage, uploadDelay time.Duration) *VFS {
 	t.Helper()
 	metaConf := meta.DefaultConf()
 	metaConf.MountPoint = "/jfs"
@@ -129,6 +133,7 @@ func newWritebackVFS(t *testing.T, metaURI string, blob object.ObjectStorage) *V
 		BufferSize:             64 << 20,
 		Writeback:              true,
 		WritebackThresholdSize: 4 << 20,
+		UploadDelay:            uploadDelay,
 	}
 	cc.SelfCheck(format.UUID)
 	// SelfCheck appends the UUID; the cache manager falls back to a memory
@@ -595,4 +600,64 @@ func TestCheckpointVerbDeltaOnAnEngineWithoutDeltas(t *testing.T) {
 	if st != 0 || res["kind"] != "full" {
 		t.Fatalf("full on sqlite: %s %v", st, res)
 	}
+}
+
+// With --writeback and a long --upload-delay, checkpoint must flush pre-pin
+// delayed staged blocks immediately rather than waiting for UploadDelay to
+// expire, while leaving post-pin writes delayed to coalesce.
+func TestCheckpointDrainBypassesUploadDelay(t *testing.T) {
+	g := newGatedStore()
+	v := newWritebackVFSWithDelay(t, "badger://"+filepath.Join(t.TempDir(), "meta"), g, 5*time.Minute)
+	t.Cleanup(func() {
+		// Drain any post-pin delayed blocks so the process-wide staging ledger
+		// stays clean for subsequent tests.
+		if flusher, ok := v.Store.(chunk.StagingFlusher); ok {
+			mark := chunk.StagingMark()
+			deadline := time.Now().Add(10 * time.Second)
+			for chunk.PendingStagedThrough(mark) > 0 && time.Now().Before(deadline) {
+				flusher.FlushStagedThrough(mark)
+				time.Sleep(20 * time.Millisecond)
+			}
+		}
+	})
+
+	for i := 0; i < 4; i++ {
+		writeFile(t, v, fmt.Sprintf("delayed-%d", i), 128<<10)
+	}
+	preMark := chunk.StagingMark()
+	// Confirm UploadDelay is actually holding the blocks in staging.
+	time.Sleep(100 * time.Millisecond)
+	if n := chunk.PendingStagedThrough(preMark); n == 0 {
+		t.Fatalf("expected pre-pin writes to remain staged under UploadDelay")
+	}
+
+	var remain, pinned uint64
+	res := startCheckpoint(v, filepath.Join(t.TempDir(), "snap.tar"), 10*time.Second, &remain, &pinned)
+	waitPinned(t, &pinned)
+
+	// Write a post-pin file while the checkpoint drains: it should NOT be
+	// flushed early by this checkpoint.
+	cutoff := nextSlice(t, v)
+	writeFile(t, v, "post-pin-delayed", 128<<10)
+
+	r := <-res
+	if r.st != 0 {
+		t.Fatalf("checkpoint with UploadDelay failed: %s (elapsed %s)", r.st, r.elapsed)
+	}
+	if r.elapsed >= 5*time.Second {
+		t.Fatalf("checkpoint waited too long (%s); expected immediate flush bypassing 5m UploadDelay", r.elapsed)
+	}
+	if n := chunk.PendingStagedThrough(preMark); n != 0 {
+		t.Fatalf("pre-pin blocks still staged after checkpoint: %d", n)
+	}
+
+	// Post-pin block should still be delayed (not landed in object storage).
+	g.mu.Lock()
+	for key := range g.landed {
+		if sliceOf(key) > cutoff {
+			g.mu.Unlock()
+			t.Fatalf("post-pin delayed block %s was uploaded early by checkpoint", key)
+		}
+	}
+	g.mu.Unlock()
 }
