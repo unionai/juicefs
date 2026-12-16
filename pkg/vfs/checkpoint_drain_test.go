@@ -631,27 +631,57 @@ func TestCheckpointDrainBypassesUploadDelay(t *testing.T) {
 		t.Fatalf("expected pre-pin writes to remain staged under UploadDelay")
 	}
 
+	// Hold only pre-pin uploads behind a gate so we can write a post-pin file
+	// while the drain loop is actively polling and prove FlushStagedThrough
+	// does not flush post-pin blocks early.
+	cutoff := nextSlice(t, v)
+	preGate := newGate(t)
+	g.setHold(func(key string) <-chan struct{} {
+		if id := sliceOf(key); id != 0 && id < cutoff {
+			return preGate.ch
+		}
+		return nil
+	})
+
 	var remain, pinned uint64
-	res := startCheckpoint(v, filepath.Join(t.TempDir(), "snap.tar"), 10*time.Second, &remain, &pinned)
+	res := startCheckpoint(v, filepath.Join(t.TempDir(), "snap.tar"), 15*time.Second, &remain, &pinned)
 	waitPinned(t, &pinned)
 
-	// Write a post-pin file while the checkpoint drains: it should NOT be
-	// flushed early by this checkpoint.
-	cutoff := nextSlice(t, v)
 	writeFile(t, v, "post-pin-delayed", 128<<10)
+	postMark := chunk.StagingMark()
+
+	// Let multiple drain poll iterations run while pre-pin uploads are held.
+	time.Sleep(2*checkpointDrainPoll + 100*time.Millisecond)
+
+	// Post-pin block must still be staged and not uploaded early.
+	if n := chunk.PendingStagedThrough(postMark) - chunk.PendingStagedThrough(preMark); n == 0 {
+		t.Fatalf("expected post-pin block to remain staged under UploadDelay")
+	}
+	g.mu.Lock()
+	for key := range g.landed {
+		if sliceOf(key) > cutoff {
+			g.mu.Unlock()
+			t.Fatalf("post-pin delayed block %s was uploaded early by checkpoint", key)
+		}
+	}
+	g.mu.Unlock()
+
+	// Release pre-pin gate: checkpoint should drain immediately, well under the 5m UploadDelay.
+	tRelease := time.Now()
+	preGate.open()
 
 	r := <-res
 	if r.st != 0 {
 		t.Fatalf("checkpoint with UploadDelay failed: %s (elapsed %s)", r.st, r.elapsed)
 	}
-	if r.elapsed >= 5*time.Second {
-		t.Fatalf("checkpoint waited too long (%s); expected immediate flush bypassing 5m UploadDelay", r.elapsed)
+	if sinceRelease := time.Since(tRelease); sinceRelease >= 5*time.Second {
+		t.Fatalf("checkpoint waited too long after release (%s); expected immediate flush bypassing 5m UploadDelay", sinceRelease)
 	}
 	if n := chunk.PendingStagedThrough(preMark); n != 0 {
 		t.Fatalf("pre-pin blocks still staged after checkpoint: %d", n)
 	}
 
-	// Post-pin block should still be delayed (not landed in object storage).
+	// Post-pin block must STILL remain un-uploaded after checkpoint completes.
 	g.mu.Lock()
 	for key := range g.landed {
 		if sliceOf(key) > cutoff {

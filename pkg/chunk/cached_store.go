@@ -1156,6 +1156,8 @@ func (store *cachedStore) scanDelayedStaging() {
 	}
 }
 
+var _ StagingFlusher = (*cachedStore)(nil)
+
 // FlushStagedThrough enqueues delayed writeback blocks staged at or before mark
 // for immediate upload, bypassing UploadDelay so checkpoints do not wait for
 // UploadDelay to expire while leaving post-mark writes delayed to coalesce.
