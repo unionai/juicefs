@@ -47,7 +47,8 @@ package meta
 // Age alone does not bound that cost. Badger keeps all versions of a key in
 // one table, so a key rewritten often under a hold grows a single table without
 // limit, and past 4 GiB the table's uint32 size wraps and Badger panics (see
-// deltaHoldMaxTable). So holds are also released once any table gets too big.
+// deltaHoldMaxTable). So holds are also released once a table they pin versions
+// in gets too big.
 //
 // The base at open is the store as it was opened: for a store just restored
 // from a chain, exactly the published version it was restored from.
@@ -76,8 +77,8 @@ var ErrNoDeltaBase = errors.New("no delta base: this client holds no confirmed c
 // it) is kept alive without a confirm.
 var deltaHoldMaxAge = 24 * time.Hour
 
-// deltaHoldMaxTable bounds how large any one table may get while checkpoints
-// are held. Tables target a few MiB; one far beyond that is a hot key whose old
+// deltaHoldMaxTable bounds how large (uncompressed) any one table may get while
+// checkpoints hold old versions in it. Tables target a few MiB; one far beyond that is a hot key whose old
 // versions the holds keep alive. A table over 4 GiB is fatal: Badger sums its
 // size in a uint32, creates the file too small, and panics reading back a footer
 // that was cut off. The limit is far below that because a compaction can merge
@@ -164,9 +165,16 @@ func (h *deltaHolds) expire(maxAge time.Duration) bool {
 	return true
 }
 
-// releaseOversized releases every hold, base and pending, if a table of db is
-// larger than maxTable, so that the next compactions can drop the versions they
-// keep alive. Returns the size of that table, or 0 if nothing was released.
+// releaseOversized releases the holds that keep old versions alive in a table of
+// db larger than maxTable, so that the next compactions can drop them. Returns
+// the size of the largest such table, or 0 if nothing was released.
+//
+// A hold at or above every version in the table pins nothing there and is kept:
+// the table stays as it is until it is next compacted, which for the last level
+// can be long after, and a checkpoint taken meanwhile must still be confirmable.
+//
+// Sizes are uncompressed. OnDiskSize would count the value-log entries a table
+// refers to, which are not in the table and which compaction cannot shrink.
 //
 // The lock is held while db is read: close takes it before the store is closed
 // and leaves no holds behind, so this never touches a closed store.
@@ -176,14 +184,27 @@ func (h *deltaHolds) releaseOversized(db *badger.DB, maxTable uint64) uint64 {
 	if h.base == nil && len(h.pending) == 0 {
 		return 0
 	}
-	var largest uint64
+	var largest, maxVersion uint64
 	for _, t := range db.Tables() {
-		largest = max(largest, uint64(t.OnDiskSize))
+		if size := uint64(t.UncompressedSize); size > maxTable {
+			largest = max(largest, size)
+			maxVersion = max(maxVersion, t.MaxVersion)
+		}
 	}
-	if largest <= maxTable {
+	released := false
+	if h.base != nil && h.base.ReadTs() < maxVersion {
+		h.base.Discard()
+		h.base = nil
+		released = true
+	}
+	for len(h.pending) > 0 && h.pending[0].ReadTs() < maxVersion {
+		h.pending[0].Discard()
+		h.pending = h.pending[1:]
+		released = true
+	}
+	if !released {
 		return 0
 	}
-	h.release()
 	return largest
 }
 
@@ -203,11 +224,6 @@ func (h *deltaHolds) drop(ts uint64) {
 func (h *deltaHolds) close() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.release()
-}
-
-// release drops every hold. The caller holds h.mu.
-func (h *deltaHolds) release() {
 	if h.base != nil {
 		h.base.Discard()
 		h.base = nil

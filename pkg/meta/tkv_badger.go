@@ -570,7 +570,7 @@ func newBadgerClient(addr string) (tkvClient, error) {
 			select {
 			case <-holdCheck.C:
 				if size := c.holds.releaseOversized(client, maxTable); size > 0 {
-					logger.Warnf("badger: released the delta-checkpoint holds, a table had grown to %d MiB of versions they kept; the next checkpoint must be full", size>>20)
+					logger.Warnf("badger: released delta-checkpoint holds, a table had grown to %d MiB (uncompressed) with versions they kept; the next checkpoint may have to be full", size>>20)
 				}
 			case <-ticker.C:
 				if c.holds.expire(deltaHoldMaxAge) {
