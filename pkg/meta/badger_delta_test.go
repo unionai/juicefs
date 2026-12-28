@@ -21,6 +21,7 @@ package meta
 import (
 	"errors"
 	"fmt"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -420,6 +421,97 @@ func TestBadgerDeltaHoldExpiresOnlyWhenOld(t *testing.T) {
 	if c.holds.expire(time.Hour) {
 		t.Fatalf("expire reported releasing an already released base")
 	}
+}
+
+// overwriteHotKey rewrites one key with n incompressible 16 KiB values, and
+// compacts them out of the memtable.
+func overwriteHotKey(t *testing.T, db *badger.DB, n int) {
+	t.Helper()
+	rnd := rand.New(rand.NewSource(1))
+	for i := 0; i < n; i++ {
+		val := make([]byte, 16<<10)
+		_, _ = rnd.Read(val)
+		if err := db.Update(func(txn *badger.Txn) error { return txn.Set([]byte("hot"), val) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Flatten(2); err != nil {
+		t.Fatalf("flatten: %s", err)
+	}
+}
+
+func largestTable(db *badger.DB) (size uint64) {
+	for _, t := range db.Tables() {
+		size = max(size, uint64(t.OnDiskSize))
+	}
+	return size
+}
+
+// All versions of a key share a table, so a hot key under a hold grows one
+// table without limit (Badger panics past 4 GiB). The holds must give way.
+func TestBadgerDeltaHoldsReleasedWhenATableOutgrowsThem(t *testing.T) {
+	const limit = 8 << 20
+	opt := badger.DefaultOptions(t.TempDir())
+	opt.Logger = nil
+	opt.MemTableSize = 1 << 20
+	opt.ValueThreshold = 100 << 10
+	db, err := badger.Open(opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &badgerClient{client: db, done: make(chan struct{})}
+	c.holds.init(db)
+	defer func() { c.holds.close(); _ = db.Close() }()
+
+	if size := c.holds.releaseOversized(db, limit); size != 0 {
+		t.Fatalf("holds released from a store whose largest table is %d bytes", size)
+	}
+	// A pending checkpoint pins versions as the base does.
+	if _, err := c.checkpointFullTo(filepath.Join(t.TempDir(), "c.tar"), nil); err != nil {
+		t.Fatal(err)
+	}
+	overwriteHotKey(t, db, 1500)
+	if size := largestTable(db); size <= limit {
+		t.Fatalf("largest table is %d bytes; the holds no longer grow it past %d and this test proves nothing", size, limit)
+	}
+	if size := c.holds.releaseOversized(db, limit); size <= limit {
+		t.Fatalf("holds kept with a table over the limit (got %d)", size)
+	}
+	if c.holds.base != nil || len(c.holds.pending) != 0 {
+		t.Fatalf("still held: base %v, %d pending", c.holds.base != nil, len(c.holds.pending))
+	}
+	if _, _, err := c.checkpointDeltaTo(filepath.Join(t.TempDir(), "d"), nil); !errors.Is(err, ErrNoDeltaBase) {
+		t.Fatalf("delta after the release: %v, want ErrNoDeltaBase", err)
+	}
+	overwriteHotKey(t, db, 200)
+	if size := largestTable(db); size > limit {
+		t.Fatalf("largest table is still %d bytes after the holds were released", size)
+	}
+}
+
+// The check runs by itself in an open client.
+func TestBadgerClientReleasesOversizedHolds(t *testing.T) {
+	size, interval := deltaHoldMaxTable, deltaHoldCheckInterval
+	deltaHoldMaxTable, deltaHoldCheckInterval = 1<<20, 20*time.Millisecond
+	tc, err := newBadgerClient(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := tc.(*badgerClient)
+	defer func() {
+		_ = c.close()
+		deltaHoldMaxTable, deltaHoldCheckInterval = size, interval
+	}()
+	overwriteHotKey(t, c.client, 3000) // more than a 32 MiB memtable
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		c.holds.mu.Lock()
+		held := c.holds.base != nil
+		c.holds.mu.Unlock()
+		if !held {
+			return
+		}
+	}
+	t.Fatalf("base still held with a table of %d bytes", largestTable(c.client))
 }
 
 func TestBadgerConfirmRules(t *testing.T) {

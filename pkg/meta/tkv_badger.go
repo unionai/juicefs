@@ -563,9 +563,15 @@ func newBadgerClient(addr string) (tkvClient, error) {
 	done := make(chan struct{})
 	c := &badgerClient{client: client, ticker: ticker, done: done}
 	c.holds.init(client)
+	holdCheck, maxTable := time.NewTicker(deltaHoldCheckInterval), deltaHoldMaxTable
 	go func() {
+		defer holdCheck.Stop()
 		for {
 			select {
+			case <-holdCheck.C:
+				if size := c.holds.releaseOversized(client, maxTable); size > 0 {
+					logger.Warnf("badger: released the delta-checkpoint holds, a table had grown to %d MiB of versions they kept; the next checkpoint must be full", size>>20)
+				}
 			case <-ticker.C:
 				if c.holds.expire(deltaHoldMaxAge) {
 					logger.Warnf("badger: released the delta-checkpoint base held for over %s without a confirm; the next checkpoint must be full", deltaHoldMaxAge)
